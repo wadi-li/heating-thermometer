@@ -1,14 +1,17 @@
 #include <Arduino.h>
 #include <DallasTemperature.h>
 #include <OneWire.h>
+#include <Preferences.h>
 #include <SensirionI2cSht3x.h>
 #include <U8g2lib.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <Wire.h>
 #include <math.h>
+#include <esp_timer.h>
 
 #include "leak_status.h"
+#include "water_meter.h"
 
 #if __has_include("wifi_config.h")
 #include "wifi_config.h"
@@ -27,6 +30,8 @@ constexpr uint8_t PIN_HOT = 5;
 constexpr uint8_t PIN_I2C_SDA = 6;
 constexpr uint8_t PIN_I2C_SCL = 7;
 constexpr uint8_t PIN_BUTTON = 10;
+constexpr uint8_t PIN_WATER_COLD = 20;
+constexpr uint8_t PIN_WATER_HOT = 21;
 
 constexpr uint32_t SAMPLE_INTERVAL_MS = 5000;
 constexpr uint32_t CONVERSION_TIME_MS = 750;  // DS18B20, 12 бит.
@@ -38,6 +43,7 @@ constexpr uint32_t WIFI_RETRY_MS = 20000;
 constexpr uint32_t LEAK_SAMPLE_INTERVAL_MS = 1000;
 constexpr uint32_t LEAK_SETTLE_MS = 50;
 constexpr uint8_t LEAK_ADC_SAMPLES = 8;
+constexpr uint32_t WATER_SAVE_INTERVAL_MS = 60000;
 
 OneWire airWire(PIN_AIR);
 OneWire coldWire(PIN_COLD);
@@ -75,8 +81,73 @@ Channel channels[] = {
     {"HOT", &hotProbe},
 };
 constexpr size_t CHANNEL_COUNT = sizeof(channels) / sizeof(channels[0]);
+constexpr uint8_t SCREEN_WATER = CHANNEL_COUNT + 1;
 
-uint8_t screen = 0;  // 0: все каналы, 1..3: крупный вид одного канала.
+struct WaterTotals {
+  uint64_t cold = 0;
+  uint64_t hot = 0;
+};
+
+WaterPulses coldMeter;
+WaterPulses hotMeter;
+WaterTotals savedWater;
+Preferences waterStorage;
+portMUX_TYPE waterLock = portMUX_INITIALIZER_UNLOCKED;
+bool waterStorageReady = false;
+uint32_t waterSaveAt = 0;
+
+void IRAM_ATTR waterPulse(void* context) {
+  auto* meter = static_cast<WaterPulses*>(context);
+  const int64_t nowUs = esp_timer_get_time();
+  portENTER_CRITICAL_ISR(&waterLock);
+  meter->onClosure(nowUs);
+  portEXIT_CRITICAL_ISR(&waterLock);
+}
+
+void readWater(WaterPulses& cold, WaterPulses& hot) {
+  portENTER_CRITICAL(&waterLock);
+  cold = coldMeter;
+  hot = hotMeter;
+  portEXIT_CRITICAL(&waterLock);
+}
+
+void beginWater() {
+  waterStorageReady = waterStorage.begin("water", false);
+  if (waterStorageReady) {
+    if (waterStorage.isKey("totals") &&
+        waterStorage.getBytes("totals", &savedWater, sizeof(savedWater)) !=
+            sizeof(savedWater)) {
+      Serial.println("WATER: ошибка чтения сохранённых показаний");
+      savedWater = {};
+      waterStorageReady = false;
+    }
+    coldMeter.count = savedWater.cold;
+    hotMeter.count = savedWater.hot;
+  } else {
+    Serial.println("WATER: хранилище недоступно");
+  }
+  pinMode(PIN_WATER_COLD, INPUT_PULLUP);
+  pinMode(PIN_WATER_HOT, INPUT_PULLUP);
+  attachInterruptArg(PIN_WATER_COLD, waterPulse, &coldMeter, FALLING);
+  attachInterruptArg(PIN_WATER_HOT, waterPulse, &hotMeter, FALLING);
+  waterSaveAt = millis();
+}
+
+void saveWater(uint32_t now) {
+  if (!waterStorageReady || now - waterSaveAt < WATER_SAVE_INTERVAL_MS) return;
+  waterSaveAt = now;
+  WaterPulses cold, hot;
+  readWater(cold, hot);
+  const WaterTotals totals{cold.count, hot.count};
+  if (totals.cold == savedWater.cold && totals.hot == savedWater.hot) return;
+  if (waterStorage.putBytes("totals", &totals, sizeof(totals)) == sizeof(totals)) {
+    savedWater = totals;
+  } else {
+    Serial.println("WATER: показания не сохранились");
+  }
+}
+
+uint8_t screen = 0;  // Температуры, подробные экраны и объём воды.
 bool conversionPending = false;
 uint32_t conversionStartedAt = 0;
 uint32_t lastDisplayAt = 0;
@@ -102,6 +173,14 @@ String readingText(float value, bool valid) {
 
 String jsonNumber(float value, bool valid) {
   return valid && isfinite(value) ? String(value, 1) : String("null");
+}
+
+String waterJson(const WaterPulses& meter, int64_t nowUs) {
+  const float flow = meter.flow(nowUs);
+  String json = "{\"pulses\":" + String(meter.count);
+  json += ",\"total_l\":" + String(meter.liters());
+  json += ",\"flow_l_min\":" + jsonNumber(flow, flow >= 0);
+  return json + "}";
 }
 
 const char* leakStateCode() {
@@ -210,6 +289,11 @@ void finishConversion() {
                 readingText(channels[2].current, channels[2].valid).c_str());
   Serial.printf("SHT30 RH=%s%%\n", readingText(roomHumidity, true).c_str());
   reportLeakStatus();
+  WaterPulses cold, hot;
+  readWater(cold, hot);
+  Serial.printf("WATER COLD=%llu L HOT=%llu L\n",
+                static_cast<unsigned long long>(cold.liters()),
+                static_cast<unsigned long long>(hot.liters()));
 
   conversionPending = false;
 }
@@ -244,7 +328,7 @@ void handleButton(uint32_t now) {
     buttonPressedAt = now;
     longPressHandled = false;
   } else if (!longPressHandled) {
-    screen = (screen + 1) % (CHANNEL_COUNT + 1);
+    screen = (screen + 1) % (SCREEN_WATER + 1);
   }
 }
 
@@ -306,10 +390,28 @@ void drawLeakStatus() {
   display.setDrawColor(1);
 }
 
+void drawWater() {
+  WaterPulses cold, hot;
+  readWater(cold, hot);
+  const int64_t nowUs = esp_timer_get_time();
+  const float coldFlow = cold.flow(nowUs);
+  const float hotFlow = hot.flow(nowUs);
+  display.setFont(u8g2_font_5x8_tf);
+  display.drawStr(0, 9, "WATER  TOTAL L  L/min");
+  display.drawStr(0, 25, "COLD");
+  display.drawStr(35, 25, String(cold.liters()).c_str());
+  display.drawStr(89, 25, readingText(coldFlow, coldFlow >= 0).c_str());
+  display.drawStr(0, 42, "HOT");
+  display.drawStr(35, 42, String(hot.liters()).c_str());
+  display.drawStr(89, 42, readingText(hotFlow, hotFlow >= 0).c_str());
+}
+
 void drawDisplay() {
   display.clearBuffer();
   if (screen == 0) {
     drawOverview();
+  } else if (screen == SCREEN_WATER) {
+    drawWater();
   } else {
     drawDetail(channels[screen - 1]);
   }
@@ -354,7 +456,11 @@ String buildJson() {
   json += leakMillivolts >= 0 ? String(leakMillivolts) : String("null");
   json += "},\"humidity_rh\":";
   json += jsonNumber(roomHumidity, true);
-  json += "}";
+  WaterPulses cold, hot;
+  readWater(cold, hot);
+  const int64_t nowUs = esp_timer_get_time();
+  json += ",\"water\":{\"cold\":" + waterJson(cold, nowUs);
+  json += ",\"hot\":" + waterJson(hot, nowUs) + "}}";
   return json;
 }
 
@@ -374,12 +480,14 @@ void configureWeb() {
              "</style><body><h1>AIR / COLD / HOT</h1>"
              "<p id='leak' role='status'>Проверка датчика протечки…</p>"
              "<p id='humidity'>Влажность воздуха: —</p>"
+             "<p id='water'>Объём воды: —</p>"
              "<pre id='data'>Загрузка показаний…</pre>"
              "<script>"
              "const messages = {checking: 'Проверка датчика протечки…', dry: 'Датчик протечки: сухо',"
              "wet: 'Обнаружена протечка', fault: 'Проверьте щуп и кабель'};"
              "const leak = document.getElementById('leak');"
              "const humidity = document.getElementById('humidity');"
+             "const water = document.getElementById('water');"
              "const formatHumidity = new Intl.NumberFormat('ru-RU', {minimumFractionDigits: 1,"
              "  maximumFractionDigits: 1});"
              "const readings = document.getElementById('data');"
@@ -392,11 +500,15 @@ void configureWeb() {
              "    leak.textContent = messages[data.leak.state];"
              "    humidity.textContent = 'Влажность воздуха: ' + (Number.isFinite(data.humidity_rh)"
              "      ? formatHumidity.format(data.humidity_rh) + ' %' : '—');"
+             "    water.textContent = 'Холодная вода: ' + data.water.cold.total_l + ' л · Горячая вода: '"
+             "      + data.water.hot.total_l + ' л. Оценка, л/мин: '"
+             "      + (data.water.cold.flow_l_min ?? '—') + ' / ' + (data.water.hot.flow_l_min ?? '—');"
              "    readings.textContent = JSON.stringify(data.channels, null, 2);"
              "  } catch {"
              "    leak.className = 'fault';"
              "    leak.textContent = 'Связь с прибором потеряна';"
              "    humidity.textContent = 'Влажность воздуха: —';"
+             "    water.textContent = 'Объём воды: —';"
              "    readings.textContent = 'Показания недоступны';"
              "  }"
              "  setTimeout(refresh, 2000);"
@@ -429,6 +541,7 @@ void handleWiFi(uint32_t now) {
 
 void setup() {
   Serial.begin(115200);
+  beginWater();
   pinMode(PIN_BUTTON, INPUT_PULLUP);
   pinMode(PIN_LEAK_DRIVE, OUTPUT);
   digitalWrite(PIN_LEAK_DRIVE, LOW);
@@ -458,6 +571,7 @@ void loop() {
   if (millis() - lastLeakSampleAt >= LEAK_SAMPLE_INTERVAL_MS) sampleLeak();
 
   const uint32_t now = millis();
+  saveWater(now);
   handleButton(now);
 
   if (conversionPending && now - conversionStartedAt >= CONVERSION_TIME_MS) {

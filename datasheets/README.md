@@ -1,5 +1,7 @@
 # Даташиты
 
+[Паспорт водосчётчика VALTEC VLF-R](VALTEC_VLF-R_passport.pdf). Схема импульсного выхода и вес импульса приведены в разделе 7. [Источник VALTEC](https://valtec.ru/document/technical/VLF-R.pdf).
+
 | Файл | Компонент | Источник |
 | --- | --- | --- |
 | [`CB3S_Tuya.pdf`](CB3S_Tuya.pdf) | Радиомодуль Tuya CB3S | [Tuya](https://images.tuyacn.com/goat/pdf/1622620538126/CB3S%20Module%20Datasheet_Tuya%20Smart_Document.pdf) |
