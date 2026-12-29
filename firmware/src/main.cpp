@@ -7,6 +7,8 @@
 #include <Wire.h>
 #include <math.h>
 
+#include "leak_status.h"
+
 #if __has_include("wifi_config.h")
 #include "wifi_config.h"
 #else
@@ -16,6 +18,8 @@
 
 // GPIO2, GPIO8 и GPIO9 участвуют в выборе режима загрузки ESP32-C3.
 // Здесь используются другие выводы, доступные на типовой Super Mini.
+constexpr uint8_t PIN_LEAK_DRIVE = 0;
+constexpr uint8_t PIN_LEAK_SENSE = 1;
 constexpr uint8_t PIN_AIR = 3;
 constexpr uint8_t PIN_COLD = 4;
 constexpr uint8_t PIN_HOT = 5;
@@ -30,6 +34,9 @@ constexpr uint32_t DISPLAY_RETRY_MS = 5000;
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 35;
 constexpr uint32_t BUTTON_LONG_PRESS_MS = 2000;
 constexpr uint32_t WIFI_RETRY_MS = 20000;
+constexpr uint32_t LEAK_SAMPLE_INTERVAL_MS = 1000;
+constexpr uint32_t LEAK_SETTLE_MS = 50;
+constexpr uint8_t LEAK_ADC_SAMPLES = 8;
 
 OneWire airWire(PIN_AIR);
 OneWire coldWire(PIN_COLD);
@@ -75,6 +82,9 @@ uint32_t lastDisplayProbeAt = 0;
 bool displayConnected = false;
 uint32_t lastWifiAttemptAt = 0;
 bool webStarted = false;
+LeakStatus leakStatus;
+int32_t leakMillivolts = -1;
+uint32_t lastLeakSampleAt = 0;
 
 bool rawButtonState = HIGH;
 bool stableButtonState = HIGH;
@@ -88,6 +98,43 @@ String temperatureText(float value, bool valid) {
 
 String jsonNumber(float value, bool valid) {
   return valid && isfinite(value) ? String(value, 1) : String("null");
+}
+
+const char* leakStateCode() {
+  switch (leakStatus.state) {
+    case LeakState::Dry: return "dry";
+    case LeakState::Wet: return "wet";
+    case LeakState::Fault: return "fault";
+    case LeakState::Checking: return "checking";
+  }
+  return "checking";
+}
+
+void reportLeakStatus() {
+  Serial.printf("LEAK=%s ADC=%ld mV\n", leakStateCode(),
+                static_cast<long>(leakMillivolts));
+}
+
+void sampleLeak() {
+  lastLeakSampleAt = millis();
+  // Между измерениями напряжение на электродах снято.
+  digitalWrite(PIN_LEAK_DRIVE, HIGH);
+  delay(LEAK_SETTLE_MS);
+
+  int32_t total = 0;
+  bool valid = true;
+  for (uint8_t i = 0; i < LEAK_ADC_SAMPLES; ++i) {
+    const int32_t value = analogReadMilliVolts(PIN_LEAK_SENSE);
+    if (value < 0) {
+      valid = false;
+      break;
+    }
+    total += value;
+  }
+  digitalWrite(PIN_LEAK_DRIVE, LOW);
+
+  leakMillivolts = valid ? total / LEAK_ADC_SAMPLES : -1;
+  if (leakStatus.update(leakMillivolts)) reportLeakStatus();
 }
 
 void startConversion() {
@@ -134,6 +181,7 @@ void finishConversion() {
                 temperatureText(channels[0].current, channels[0].valid).c_str(),
                 temperatureText(channels[1].current, channels[1].valid).c_str(),
                 temperatureText(channels[2].current, channels[2].valid).c_str());
+  reportLeakStatus();
 
   conversionPending = false;
 }
@@ -182,7 +230,7 @@ void drawOverview() {
 
   for (size_t i = 0; i < CHANNEL_COUNT; ++i) {
     const Channel& channel = channels[i];
-    const uint8_t y = 24 + 16 * i;
+    const uint8_t y = 21 + 12 * i;
     display.drawStr(0, y, channel.name);
     display.drawStr(31, y,
                     temperatureText(channel.current, channel.valid).c_str());
@@ -198,15 +246,33 @@ void drawDetail(const Channel& channel) {
   display.drawStr(0, 10, channel.name);
   display.drawStr(87, 10, "deg C");
   display.setFont(u8g2_font_logisoso24_tn);
-  display.drawStr(0, 40,
+  display.drawStr(0, 35,
                   temperatureText(channel.current, channel.valid).c_str());
   display.setFont(u8g2_font_6x10_tf);
-  display.drawStr(0, 60, "MIN");
-  display.drawStr(28, 60,
+  display.drawStr(0, 47, "MIN");
+  display.drawStr(28, 47,
                   temperatureText(channel.minimum, channel.hasExtrema).c_str());
-  display.drawStr(70, 60, "MAX");
-  display.drawStr(98, 60,
+  display.drawStr(70, 47, "MAX");
+  display.drawStr(98, 47,
                   temperatureText(channel.maximum, channel.hasExtrema).c_str());
+}
+
+void drawLeakStatus() {
+  const char* text = "WATER: CHECKING";
+  switch (leakStatus.state) {
+    case LeakState::Dry: text = "WATER: DRY"; break;
+    case LeakState::Wet: text = "WATER: LEAK!"; break;
+    case LeakState::Fault: text = "WATER: CHECK WIRE"; break;
+    case LeakState::Checking: break;
+  }
+
+  display.setFont(u8g2_font_6x10_tf);
+  if (leakStatus.state == LeakState::Wet || leakStatus.state == LeakState::Fault) {
+    display.drawBox(0, 51, 128, 13);
+    display.setDrawColor(0);
+  }
+  display.drawStr(2, 61, text);
+  display.setDrawColor(1);
 }
 
 void drawDisplay() {
@@ -216,6 +282,7 @@ void drawDisplay() {
   } else {
     drawDetail(channels[screen - 1]);
   }
+  drawLeakStatus();
   display.sendBuffer();
 }
 
@@ -250,6 +317,10 @@ String buildJson() {
     json += ",\"max\":" +
             jsonNumber(channel.maximum, channel.hasExtrema) + '}';
   }
+  json += "},\"leak\":{\"state\":\"";
+  json += leakStateCode();
+  json += "\",\"voltage_mv\":";
+  json += leakMillivolts >= 0 ? String(leakMillivolts) : String("null");
   json += "}}";
   return json;
 }
@@ -260,15 +331,37 @@ void configureWeb() {
   });
   web.on("/", HTTP_GET, []() {
     web.send(200, "text/html; charset=utf-8",
-             "<!doctype html><html><meta charset='utf-8'>"
+             "<!doctype html><html lang='ru'><meta charset='utf-8'>"
              "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-             "<title>Heating thermometer</title>"
-             "<body><h1>AIR / COLD / HOT</h1><pre id='data'>Loading...</pre>"
-             "<script>async function refresh(){try{const r=await fetch('/api/temperatures');"
-             "const d=await r.json();document.getElementById('data').textContent="
-             "JSON.stringify(d.channels,null,2)}catch(e){"
-             "document.getElementById('data').textContent=String(e)}}"
-             "refresh();setInterval(refresh,5000)</script></body></html>");
+             "<title>Термометр системы отопления</title>"
+             "<style>"
+             "#leak{background:#D6DBE0;color:#172126;border-radius:8px;padding:8px}"
+             "#leak.dry{background:#A9D2B2}#leak.wet{background:#E3ADAA;color:#70141b}"
+             "#leak.fault{background:#E7C997}"
+             "</style><body><h1>AIR / COLD / HOT</h1>"
+             "<p id='leak' role='status'>Проверка датчика протечки…</p>"
+             "<pre id='data'>Загрузка показаний…</pre>"
+             "<script>"
+             "const messages = {checking: 'Проверка датчика протечки…', dry: 'Датчик протечки: сухо',"
+             "wet: 'Обнаружена протечка', fault: 'Проверьте щуп и кабель'};"
+             "const leak = document.getElementById('leak');"
+             "const readings = document.getElementById('data');"
+             "async function refresh() {"
+             "  try {"
+             "    const response = await fetch('/api/temperatures', {cache: 'no-store'});"
+             "    if (!response.ok) throw new Error(response.status);"
+             "    const data = await response.json();"
+             "    leak.className = data.leak.state;"
+             "    leak.textContent = messages[data.leak.state];"
+             "    readings.textContent = JSON.stringify(data.channels, null, 2);"
+             "  } catch {"
+             "    leak.className = 'fault';"
+             "    leak.textContent = 'Связь с прибором потеряна';"
+             "    readings.textContent = 'Показания недоступны';"
+             "  }"
+             "  setTimeout(refresh, 2000);"
+             "}"
+             "refresh();</script></body></html>");
   });
 }
 
@@ -297,6 +390,10 @@ void handleWiFi(uint32_t now) {
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_BUTTON, INPUT_PULLUP);
+  pinMode(PIN_LEAK_DRIVE, OUTPUT);
+  digitalWrite(PIN_LEAK_DRIVE, LOW);
+  analogSetPinAttenuation(PIN_LEAK_SENSE, ADC_11db);
+  sampleLeak();
 
   Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
   Wire.setClock(100000);
@@ -318,6 +415,8 @@ void setup() {
 }
 
 void loop() {
+  if (millis() - lastLeakSampleAt >= LEAK_SAMPLE_INTERVAL_MS) sampleLeak();
+
   const uint32_t now = millis();
   handleButton(now);
 
