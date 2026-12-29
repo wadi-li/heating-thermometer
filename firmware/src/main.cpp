@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <DallasTemperature.h>
 #include <OneWire.h>
+#include <SensirionI2cSht3x.h>
 #include <U8g2lib.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -23,8 +24,8 @@ constexpr uint8_t PIN_LEAK_SENSE = 1;
 constexpr uint8_t PIN_AIR = 3;
 constexpr uint8_t PIN_COLD = 4;
 constexpr uint8_t PIN_HOT = 5;
-constexpr uint8_t PIN_OLED_SDA = 6;
-constexpr uint8_t PIN_OLED_SCL = 7;
+constexpr uint8_t PIN_I2C_SDA = 6;
+constexpr uint8_t PIN_I2C_SCL = 7;
 constexpr uint8_t PIN_BUTTON = 10;
 
 constexpr uint32_t SAMPLE_INTERVAL_MS = 5000;
@@ -44,13 +45,14 @@ OneWire hotWire(PIN_HOT);
 DallasTemperature airProbe(&airWire);
 DallasTemperature coldProbe(&coldWire);
 DallasTemperature hotProbe(&hotWire);
+SensirionI2cSht3x humiditySensor;
 
 #ifdef OLED_SH1106
 U8G2_SH1106_128X64_NONAME_F_HW_I2C display(
-    U8G2_R0, U8X8_PIN_NONE, PIN_OLED_SCL, PIN_OLED_SDA);
+    U8G2_R0, U8X8_PIN_NONE, PIN_I2C_SCL, PIN_I2C_SDA);
 #else
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C display(
-    U8G2_R0, U8X8_PIN_NONE, PIN_OLED_SCL, PIN_OLED_SDA);
+    U8G2_R0, U8X8_PIN_NONE, PIN_I2C_SCL, PIN_I2C_SDA);
 #endif
 
 WebServer web(80);
@@ -85,6 +87,8 @@ bool webStarted = false;
 LeakStatus leakStatus;
 int32_t leakMillivolts = -1;
 uint32_t lastLeakSampleAt = 0;
+uint8_t humidityAddress = 0;
+float roomHumidity = NAN;
 
 bool rawButtonState = HIGH;
 bool stableButtonState = HIGH;
@@ -92,7 +96,7 @@ bool longPressHandled = false;
 uint32_t buttonChangedAt = 0;
 uint32_t buttonPressedAt = 0;
 
-String temperatureText(float value, bool valid) {
+String readingText(float value, bool valid) {
   return valid && isfinite(value) ? String(value, 1) : String("--.-");
 }
 
@@ -156,6 +160,28 @@ void startConversion() {
   conversionPending = true;
 }
 
+void sampleHumidity() {
+  roomHumidity = NAN;
+  for (const uint8_t address : {SHT30_I2C_ADDR_44, SHT30_I2C_ADDR_45}) {
+    if (humidityAddress != 0 && address != humidityAddress) continue;
+
+    humiditySensor.begin(Wire, address);
+    float temperature = NAN;
+    float humidity = NAN;
+    const int16_t error = humiditySensor.measureSingleShot(
+        REPEATABILITY_HIGH, false, temperature, humidity);
+    if (error != 0 || !isfinite(humidity) || humidity < 0 || humidity > 100) {
+      continue;
+    }
+
+    if (humidityAddress == 0) Serial.printf("SHT30 I2C: 0x%02X\n", address);
+    humidityAddress = address;
+    roomHumidity = humidity;
+    return;
+  }
+  humidityAddress = 0;
+}
+
 void finishConversion() {
   for (auto& channel : channels) {
     const float reading = channel.conversionRequested
@@ -177,10 +203,12 @@ void finishConversion() {
     }
   }
 
+  sampleHumidity();
   Serial.printf("AIR=%s COLD=%s HOT=%s\n",
-                temperatureText(channels[0].current, channels[0].valid).c_str(),
-                temperatureText(channels[1].current, channels[1].valid).c_str(),
-                temperatureText(channels[2].current, channels[2].valid).c_str());
+                readingText(channels[0].current, channels[0].valid).c_str(),
+                readingText(channels[1].current, channels[1].valid).c_str(),
+                readingText(channels[2].current, channels[2].valid).c_str());
+  Serial.printf("SHT30 RH=%s%%\n", readingText(roomHumidity, true).c_str());
   reportLeakStatus();
 
   conversionPending = false;
@@ -230,15 +258,18 @@ void drawOverview() {
 
   for (size_t i = 0; i < CHANNEL_COUNT; ++i) {
     const Channel& channel = channels[i];
-    const uint8_t y = 21 + 12 * i;
+    const uint8_t y = 20 + 10 * i;
     display.drawStr(0, y, channel.name);
     display.drawStr(31, y,
-                    temperatureText(channel.current, channel.valid).c_str());
+                    readingText(channel.current, channel.valid).c_str());
     display.drawStr(65, y,
-                    temperatureText(channel.minimum, channel.hasExtrema).c_str());
+                    readingText(channel.minimum, channel.hasExtrema).c_str());
     display.drawStr(98, y,
-                    temperatureText(channel.maximum, channel.hasExtrema).c_str());
+                    readingText(channel.maximum, channel.hasExtrema).c_str());
   }
+  const String humidity = readingText(roomHumidity, true) + "%";
+  display.drawStr(0, 49, "RH");
+  display.drawStr(31, 49, humidity.c_str());
 }
 
 void drawDetail(const Channel& channel) {
@@ -247,14 +278,14 @@ void drawDetail(const Channel& channel) {
   display.drawStr(87, 10, "deg C");
   display.setFont(u8g2_font_logisoso24_tn);
   display.drawStr(0, 35,
-                  temperatureText(channel.current, channel.valid).c_str());
+                  readingText(channel.current, channel.valid).c_str());
   display.setFont(u8g2_font_6x10_tf);
   display.drawStr(0, 47, "MIN");
   display.drawStr(28, 47,
-                  temperatureText(channel.minimum, channel.hasExtrema).c_str());
+                  readingText(channel.minimum, channel.hasExtrema).c_str());
   display.drawStr(70, 47, "MAX");
   display.drawStr(98, 47,
-                  temperatureText(channel.maximum, channel.hasExtrema).c_str());
+                  readingText(channel.maximum, channel.hasExtrema).c_str());
 }
 
 void drawLeakStatus() {
@@ -321,7 +352,9 @@ String buildJson() {
   json += leakStateCode();
   json += "\",\"voltage_mv\":";
   json += leakMillivolts >= 0 ? String(leakMillivolts) : String("null");
-  json += "}}";
+  json += "},\"humidity_rh\":";
+  json += jsonNumber(roomHumidity, true);
+  json += "}";
   return json;
 }
 
@@ -340,11 +373,15 @@ void configureWeb() {
              "#leak.fault{background:#E7C997}"
              "</style><body><h1>AIR / COLD / HOT</h1>"
              "<p id='leak' role='status'>Проверка датчика протечки…</p>"
+             "<p id='humidity'>Влажность воздуха: —</p>"
              "<pre id='data'>Загрузка показаний…</pre>"
              "<script>"
              "const messages = {checking: 'Проверка датчика протечки…', dry: 'Датчик протечки: сухо',"
              "wet: 'Обнаружена протечка', fault: 'Проверьте щуп и кабель'};"
              "const leak = document.getElementById('leak');"
+             "const humidity = document.getElementById('humidity');"
+             "const formatHumidity = new Intl.NumberFormat('ru-RU', {minimumFractionDigits: 1,"
+             "  maximumFractionDigits: 1});"
              "const readings = document.getElementById('data');"
              "async function refresh() {"
              "  try {"
@@ -353,10 +390,13 @@ void configureWeb() {
              "    const data = await response.json();"
              "    leak.className = data.leak.state;"
              "    leak.textContent = messages[data.leak.state];"
+             "    humidity.textContent = 'Влажность воздуха: ' + (Number.isFinite(data.humidity_rh)"
+             "      ? formatHumidity.format(data.humidity_rh) + ' %' : '—');"
              "    readings.textContent = JSON.stringify(data.channels, null, 2);"
              "  } catch {"
              "    leak.className = 'fault';"
              "    leak.textContent = 'Связь с прибором потеряна';"
+             "    humidity.textContent = 'Влажность воздуха: —';"
              "    readings.textContent = 'Показания недоступны';"
              "  }"
              "  setTimeout(refresh, 2000);"
@@ -395,7 +435,7 @@ void setup() {
   analogSetPinAttenuation(PIN_LEAK_SENSE, ADC_11db);
   sampleLeak();
 
-  Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.setClock(100000);
   findDisplay();
   if (!displayConnected) Serial.println("OLED I2C: не найден");

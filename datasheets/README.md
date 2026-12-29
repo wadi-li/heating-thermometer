@@ -8,7 +8,7 @@
 | [`ESP32-C3_Hardware_Design_Guidelines_Espressif.pdf`](ESP32-C3_Hardware_Design_Guidelines_Espressif.pdf) | Рекомендации по АЦП для датчика протечки | [Espressif](https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32c3/schematic-checklist.html#adc) |
 | [`ESP32-C3_SuperMini_pinout.pdf`](ESP32-C3_SuperMini_pinout.pdf) | Распиновка типовой платы Super Mini | [Руководство MakerGuides](https://www.makerguides.com/wp-content/uploads/2025/04/ESP32-C3-SuperMini-Manual.pdf) |
 | [`SSD1306_Solomon_Systech_candidate.pdf`](SSD1306_Solomon_Systech_candidate.pdf) | Контроллер OLED SSD1306 | [Копия у Adafruit](https://cdn-shop.adafruit.com/datasheets/SSD1306.pdf) |
-| [`SHT3x-DIS_Sensirion_candidate.pdf`](SHT3x-DIS_Sensirion_candidate.pdf) | Семейство датчиков температуры и влажности SHT3x-DIS | [Sensirion](https://sensirion.com/media/documents/213E6A3B/6B29480F/Sensirion_Datasheet_SHT3x-DIS_EN.pdf) |
+| [`SHT3x-DIS_Sensirion_candidate.pdf`](SHT3x-DIS_Sensirion_candidate.pdf) | Семейство SHT3x-DIS. Справочник по микросхеме SHT30 в модуле GY-SHT30-D | [Sensirion](https://sensirion.com/media/documents/213E6A3B/6B29480F/Sensirion_Datasheet_SHT3x-DIS_EN.pdf) |
 | [`SHT3x_filter_membrane_Sensirion_candidate.pdf`](SHT3x_filter_membrane_Sensirion_candidate.pdf) | Мембранный вариант SHT3x | [Sensirion](https://sensirion.com/media/documents/9D103E42/6B294959/Sensirion_Datasheet_SHT3x_membrane_EN.pdf) |
 
-Документы SHT3x сохранены для сравнения с датчиком на фотографиях. Его модель пока не установлена. Контроллер четырёхконтактного OLED также не подтверждён: прошивка поддерживает SSD1306 и альтернативный SH1106.
+Модель датчика на фотографиях старого термогигрометра пока не установлена. Контроллер четырёхконтактного OLED также не подтверждён. Прошивка поддерживает SSD1306 и SH1106.
