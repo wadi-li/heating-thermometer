@@ -1,0 +1,5 @@
+.venv/
+firmware/.pio/
+firmware/.vscode/
+firmware/backups/
+firmware/include/wifi_config.h
